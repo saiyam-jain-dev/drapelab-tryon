@@ -698,3 +698,25 @@ textarea {
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .capsule-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+:root { --accent: #a54126; }
+.panel { box-shadow: none; border-radius: 8px; }
+.panel-title { font: 600 17px/1.25 Georgia, serif; letter-spacing: -.02em; }
+.panel-header .btn { flex-shrink: 0; }
+.model-card:not(.selected):not(:hover) {
+  background: transparent;
+  border-color: transparent;
+  border-bottom-color: var(--border);
+  border-radius: 0;
+}
+.model-card.selected { border-left: 3px solid var(--accent); }
+.stage-frame { background: #ede7de; border-radius: 4px; }
+.stage-frame .local-sketch { max-width: 380px; }
+.big-score { font-variant-numeric: tabular-nums; }
+.btn-accent { background: var(--accent); color: white; }
+.chip, .btn-sm { min-height: 32px; }
+@media (max-width: 640px) {
+  .studio-actions, .stage-toolbar, .panel-header { flex-wrap: wrap; gap: 8px; }
+}
+
+:focus-visible { outline: 3px solid #2068bf; outline-offset: 3px; }
