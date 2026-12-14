@@ -13,7 +13,7 @@ export function LooksView({ looks, onLoadLook, onDeleteLook }: LooksViewProps) {
       <div className="panel" style={{ textAlign: "center", padding: "3rem 1.5rem" }}>
         <h2 className="panel-title" style={{ fontSize: "1.1rem" }}>No saved looks yet</h2>
         <p className="muted" style={{ maxWidth: 440, margin: "0.5rem auto 0" }}>
-          Build an outfit in Try-On Studio, run a render job, and save it here to compare fit confidence and color harmony across looks.
+          Save an outfit in Try-On Studio to compare the fit and colors here. Photos stay out of your gallery.
         </p>
       </div>
     );
@@ -24,14 +24,11 @@ export function LooksView({ looks, onLoadLook, onDeleteLook }: LooksViewProps) {
       {looks.map((look) => (
         <div key={look.id} className="panel">
           <div className="look-thumb">
-            {look.previewUrl ? (
-              <img src={look.previewUrl} alt={look.title} style={{ height: "100%", width: "auto" }} />
-            ) : (
-              <div
-                style={{ height: "100%", display: "flex", alignItems: "center" }}
-                dangerouslySetInnerHTML={{ __html: look.previewSvg }}
-              />
-            )}
+            <img
+              src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(look.previewSvg)}`}
+              alt={`Local sketch of ${look.title}`}
+              style={{ height: "100%", width: "auto" }}
+            />
           </div>
           <div style={{ fontWeight: 700, fontSize: "0.94rem" }}>{look.title}</div>
           <div className="muted mono" style={{ fontSize: "0.74rem", marginTop: "0.2rem" }}>

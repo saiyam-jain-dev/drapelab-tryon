@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   Download,
   Layers,
-  Play,
+  Camera,
   Plus,
-  Settings,
   Shirt,
   Sparkles,
   Sun
@@ -20,12 +19,14 @@ import type {
   SavedLook,
   SizeLabel,
   TryOnJob,
+  TryOnPhotos,
   TuckMode
 } from "@shared/types";
-import { api, type HealthResponse } from "./api";
+import { api, staticPreview, type HealthResponse } from "./api";
+import { PhotoTryOn } from "./components/PhotoTryOn";
 import { CapsuleView } from "./components/CapsuleView";
 import { LooksView } from "./components/LooksView";
-import { CustomGarmentModal, CustomModelModal, SettingsModal } from "./components/Modals";
+import { CustomGarmentModal, CustomModelModal } from "./components/Modals";
 
 type ActiveTab = "studio" | "capsule" | "looks";
 
@@ -42,6 +43,8 @@ const ACCESSIBILITY_FILTERS: Array<{ tag: AccessibilityTag; label: string }> = [
   { tag: "magnetic-closures", label: "Magnetic" },
   { tag: "seated-rise", label: "Seated rise" },
   { tag: "wide-armhole", label: "Wide armhole" },
+  { tag: "pull-on-waist", label: "Pull-on waist" },
+  { tag: "flat-seams", label: "Flat seams" },
   { tag: "sensory-friendly", label: "Sensory" }
 ];
 
@@ -82,9 +85,11 @@ export default function App() {
   const [activeJob, setActiveJob] = useState<TryOnJob | null>(null);
   const [runningJob, setRunningJob] = useState(false);
 
-  const [byoApiKey, setByoApiKey] = useState("");
-  const [preferRemote, setPreferRemote] = useState(true);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [photoOpen, setPhotoOpen] = useState(false);
+  const [showSketch, setShowSketch] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [loadError, setLoadError] = useState("");
+  const selection = useRef(0);
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [garmentModalOpen, setGarmentModalOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -97,7 +102,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       const [h, m, g, l] = await Promise.all([
-        api.getHealth(byoApiKey),
+        api.getHealth(),
         api.getModels(),
         api.getGarments(),
         api.getLooks()
@@ -106,12 +111,8 @@ export default function App() {
       setModels(m.models);
       setGarments(g.garments);
       setLooks(l.looks);
-    })();
+    })().catch(() => setLoadError("Could not open the wardrobe. Check the server and reload the page."));
   }, []);
-
-  useEffect(() => {
-    void api.getHealth(byoApiKey).then(setHealth).catch(() => {});
-  }, [byoApiKey]);
 
   const filteredGarments = useMemo(() => {
     return garments.filter((g) => {
@@ -130,6 +131,12 @@ export default function App() {
 
   // Live synchronous fit + Lab color + SVG preview update whenever selection changes
   useEffect(() => {
+    selection.current += 1;
+    setActiveJob(null);
+    setShowSketch(false);
+    setPreviewSvg("");
+    setFitAnalysis(null);
+    setColorHarmony(null);
     if (!selectedModelId || selectedGarmentIds.length === 0) return;
     let cancelled = false;
     void api
@@ -146,7 +153,7 @@ export default function App() {
         setColorHarmony(res.colorHarmony);
         setPreviewSvg(res.previewSvg);
       })
-      .catch(() => {});
+      .catch(() => { if (!cancelled) showToast("Could not update this outfit."); });
     return () => {
       cancelled = true;
     };
@@ -173,42 +180,39 @@ export default function App() {
     });
   };
 
-  const runTryOnJob = async () => {
+  const runTryOnJob = async (photos: TryOnPhotos) => {
+    const current = selection.current;
+    const start = performance.now();
+    setPhotoOpen(false);
+    setActiveJob(null);
+    setShowSketch(false);
     setRunningJob(true);
+    setElapsed(0);
+    const timer = window.setInterval(() => setElapsed(Math.floor((performance.now() - start) / 1000)), 1000);
     try {
-      const { job: initial } = await api.enqueueTryOn(
-        {
-          modelId: selectedModelId,
-          garmentIds: selectedGarmentIds,
-          selectedSizes,
-          lightingPreset,
-          tuckMode,
-          idempotencyKey: `${selectedModelId}-${selectedGarmentIds.join(",")}-${lightingPreset}-${tuckMode}-${Date.now()}`,
-          preferRemote
-        },
-        byoApiKey
-      );
-      setActiveJob(initial);
-
-      for (let i = 0; i < 25; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        const { job: updated } = await api.getTryOnJob(initial.id);
-        setActiveJob(updated);
-        if (updated.status === "succeeded" || updated.status === "failed") {
-          if (updated.resultSvg) setPreviewSvg(updated.resultSvg);
-          if (updated.fitAnalysis) setFitAnalysis(updated.fitAnalysis);
-          if (updated.colorHarmony) setColorHarmony(updated.colorHarmony);
-          showToast(
-            updated.status === "succeeded"
-              ? `Try-on complete via ${updated.engine}`
-              : "Try-on job failed"
-          );
-          break;
-        }
+      let { job } = await api.enqueueTryOn({
+        modelId: selectedModelId,
+        garmentIds: selectedGarmentIds,
+        selectedSizes,
+        lightingPreset,
+        tuckMode,
+        idempotencyKey: crypto.randomUUID(),
+        photos
+      });
+      while (current === selection.current) {
+        setActiveJob(job);
+        if (job.status === "failed" || job.status === "succeeded") break;
+        if (performance.now() - start > 165_000) throw new Error("This preview is taking too long. Check the job before retrying.");
+        await new Promise(r => setTimeout(r, 1000));
+        job = (await api.getTryOnJob(job.id)).job;
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to run try-on job");
+      if (current === selection.current) {
+        setActiveJob(null);
+        showToast(err instanceof Error ? err.message : "Could not run the photo try-on.");
+      }
     } finally {
+      window.clearInterval(timer);
       setRunningJob(false);
     }
   };
@@ -221,22 +225,21 @@ export default function App() {
       .filter(Boolean);
     const title = `${model?.name ?? "Model"}: ${chosenGarments.slice(0, 2).join(" + ")}`;
 
-    const { look } = await api.saveLook({
-      title,
-      modelId: selectedModelId,
-      garmentIds: selectedGarmentIds,
-      selectedSizes,
-      lightingPreset,
-      tuckMode,
-      fitConfidence: fitAnalysis.overallConfidence,
-      harmonyScore: colorHarmony.overallScore,
-      engine: activeJob?.engine ?? "local-compositor",
-      previewSvg,
-      previewUrl: activeJob?.resultUrl ?? null,
-      notes: colorHarmony.explanation
-    });
-    setLooks((prev) => [look, ...prev]);
-    showToast("Saved look to wardrobe gallery");
+    try {
+      const { look } = await api.saveLook({
+        title: title.slice(0, 80),
+        modelId: selectedModelId,
+        garmentIds: selectedGarmentIds,
+        selectedSizes,
+        lightingPreset,
+        tuckMode,
+        notes: colorHarmony.explanation.slice(0, 240)
+      });
+      setLooks((prev) => [look, ...prev]);
+      showToast("Saved the outfit and its sketch");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not save the look.");
+    }
   };
 
   const handleDownloadSvg = () => {
@@ -254,6 +257,7 @@ export default function App() {
     .map((id) => garments.find((g) => g.id === id))
     .filter((g): g is GarmentItem => Boolean(g));
 
+  const photoPiece = selectedGarments.find(g => g.id === activeJob?.photoGarmentId);
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -292,11 +296,11 @@ export default function App() {
         <div className="topbar-actions">
           <span className={`engine-pill ${health?.clothsyConfigured ? "ready" : ""}`}>
             <span className="dot" />
-            {health?.clothsyConfigured ? "Clothsy AI Ready" : "Local Mesh Engine"}
+            {health?.clothsyConfigured ? "Clothsy configured" : "Local sketches"}
           </span>
-          <button type="button" className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
-            <Settings size={14} />
-            Settings
+          <button type="button" className="btn btn-sm" disabled={!previewSvg || runningJob} onClick={() => setPhotoOpen(true)}>
+            <Camera size={14} />
+            Photo try-on
           </button>
         </div>
       </header>
@@ -322,10 +326,14 @@ export default function App() {
       )}
 
       <main className="main-container">
+        {loadError && <p role="alert" className="banner-note banner-warn">{loadError}</p>}
+        {staticPreview && <aside className="preview-banner">
+          <strong>Browser preview</strong> Try sample outfits and save sketches in this tab. Reloading clears your changes. Clothsy photo generation needs the <a href="https://github.com/saiyam-jain-dev/drapelab-tryon#photo-try-on">server build</a>.
+        </aside>}
         {tab === "studio" && (
           <div className="studio-grid">
             {/* Left column: Models & Garments */}
-            <div>
+            <div className="studio-catalog">
               <div className="panel">
                 <div className="panel-header">
                   <h2 className="panel-title">Model profile</h2>
@@ -343,7 +351,7 @@ export default function App() {
                       onClick={() => setSelectedModelId(m.id)}
                     >
                       <span className="swatch-circle" style={{ background: m.skinHex }}>
-                        {m.imageUrl && <img src={m.imageUrl} alt={m.name} />}
+
                       </span>
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontWeight: 700, fontSize: "0.84rem" }}>{m.name}</div>
@@ -381,6 +389,7 @@ export default function App() {
                 <input
                   className="search-input"
                   type="search"
+                  aria-label="Search the wardrobe"
                   placeholder="Search fabric, brand, or name..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -411,6 +420,7 @@ export default function App() {
                 </div>
 
                 <div className="garment-list">
+                  {!filteredGarments.length && <p className="muted">No pieces match those filters. Clear a filter or try a different search.</p>}
                   {filteredGarments.map((g) => {
                     const isSelected = selectedGarmentIds.includes(g.id);
                     return (
@@ -421,7 +431,7 @@ export default function App() {
                         onClick={() => toggleGarment(g)}
                       >
                         <span className="garment-swatch" style={{ background: g.primaryHex }}>
-                          {g.imageUrl && <img src={g.imageUrl} alt={g.name} />}
+
                         </span>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ fontWeight: 700, fontSize: "0.82rem" }}>{g.name}</div>
@@ -445,10 +455,27 @@ export default function App() {
 
             {/* Center column: Fitting Room Stage */}
             <div className="panel">
+              <div className="studio-actions">
+                <button type="button" className="btn btn-accent" disabled={!previewSvg || runningJob} onClick={() => setPhotoOpen(true)}>
+                  <Camera size={15} /> {runningJob ? `Generating · ${elapsed}s` : "Try on a photo"}
+                </button>
+                <button type="button" className="btn" disabled={!previewSvg} onClick={handleSaveLook}>
+                  <Bookmark size={15} /> Save Look
+                </button>
+                <button type="button" className="btn" disabled={!previewSvg} onClick={handleDownloadSvg} aria-label="Download local SVG sketch">
+                  <Download size={15} /> SVG
+                </button>
+              </div>
+              {runningJob && <p role="status" className="banner-note">Clothsy is working on your photo. Changing the outfit will hide this result and may still use a credit.</p>}
+              {activeJob?.fallbackReason && <p role="alert" className="banner-note banner-warn">{activeJob.fallbackReason} Showing the local sketch.</p>}
+              {activeJob?.resultUrl && <div className="photo-caption">
+                <span>AI-generated preview of {photoPiece?.name} · {((Date.parse(activeJob.updatedAt) - Date.parse(activeJob.createdAt)) / 1000).toFixed(1)}s. Actual fit may differ.</span>
+                <button className="btn btn-sm" onClick={() => setShowSketch(!showSketch)}>{showSketch ? "See photo" : "See sketch"}</button>
+              </div>}
               <div className="stage-toolbar">
                 <div className="chip-row">
                   <span className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 4, marginRight: 4 }}>
-                    <Sun size={14} /> Light:
+                    <Sun size={14} /> Light
                   </span>
                   {(["3200k", "5000k", "6500k"] as LightingPreset[]).map((preset) => (
                     <button
@@ -477,13 +504,10 @@ export default function App() {
               </div>
 
               <div className="stage-frame">
-                {activeJob?.resultUrl ? (
-                  <img className="remote-render" src={activeJob.resultUrl} alt="Clothsy virtual try-on render" />
+                {activeJob?.resultUrl && !showSketch ? (
+                  <img className="remote-render" src={activeJob.resultUrl} alt={`AI-generated try-on of ${photoPiece?.name}`} referrerPolicy="no-referrer" onError={() => { setShowSketch(true); showToast("The photo link expired or failed to load."); }} />
                 ) : previewSvg ? (
-                  <div
-                    style={{ width: "100%", display: "flex", justifyContent: "center" }}
-                    dangerouslySetInnerHTML={{ __html: previewSvg }}
-                  />
+                  <img className="local-sketch" alt="Local sketch of the selected outfit" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(previewSvg)}`} />
                 ) : (
                   <span className="muted">Select a model and garment to preview</span>
                 )}
@@ -523,7 +547,7 @@ export default function App() {
                           }))
                         }
                       >
-                        {SIZES.map((sz) => (
+                        {SIZES.filter(sz => g.sizeSpecs[sz]).map((sz) => (
                           <option key={sz} value={sz}>
                             {sz}
                             {fitReport?.recommendedSize === sz ? " *" : ""}
@@ -535,60 +559,17 @@ export default function App() {
                 })}
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.6rem", marginTop: "0.9rem" }}>
-                <button
-                  type="button"
-                  className="btn btn-accent"
-                  style={{ flex: 1 }}
-                  disabled={runningJob}
-                  onClick={runTryOnJob}
-                >
-                  <Play size={15} />
-                  {runningJob ? "Running try-on pipeline..." : "Run Try-On Job"}
-                </button>
-                <button type="button" className="btn" onClick={handleSaveLook}>
-                  <Bookmark size={15} />
-                  Save Look
-                </button>
-                <button type="button" className="btn" onClick={handleDownloadSvg}>
-                  <Download size={15} />
-                  SVG
-                </button>
-              </div>
-
-              {activeJob && (
-                <div style={{ marginTop: "0.85rem" }}>
-                  <div className="panel-header" style={{ marginBottom: "0.4rem" }}>
-                    <span className="muted mono">
-                      Job {activeJob.id} · engine: <strong>{activeJob.engine}</strong>
-                    </span>
-                    <span className={`risk-pill ${activeJob.status === "succeeded" ? "risk-low" : "risk-moderate"}`}>
-                      {activeJob.status}
-                    </span>
-                  </div>
-                  {activeJob.fallbackReason && (
-                    <div className="banner-note">{activeJob.fallbackReason}</div>
-                  )}
-                  <div className="timeline-list">
-                    {activeJob.timeline.map((step, i) => (
-                      <div key={`${step.status}-${i}`} className="timeline-item">
-                        <span>{step.status}</span>
-                        <span className="muted">{step.detail}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <p className="muted">Light, tuck and sizes change the sketch. Photo try-on previews one garment at a time.</p>
             </div>
 
             {/* Right column: Fit Confidence & Color Harmony */}
             <div className="studio-right">
               <div className="panel">
                 <div className="panel-header">
-                  <h2 className="panel-title">Fit confidence</h2>
+                  <h2 className="panel-title">Fit by measurement</h2>
                   {fitAnalysis && (
                     <span className={`risk-pill risk-${fitAnalysis.returnRiskBand}`}>
-                      {fitAnalysis.returnRiskBand} return risk
+                      {fitAnalysis.returnRiskBand} fit risk
                     </span>
                   )}
                 </div>
@@ -597,9 +578,10 @@ export default function App() {
                   <>
                     <div className="score-header">
                       <span className="big-score">{fitAnalysis.overallConfidence}%</span>
-                      <span className="muted">Anthropometric ease score</span>
+                      <span className="muted">Estimated match</span>
                     </div>
 
+                    <p className="muted">Compare the extra room in each size with your preferred fit. Scores use sample size charts.</p>
                     {fitAnalysis.perGarment.map((report) => (
                       <div key={report.garmentId} style={{ marginTop: "0.9rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border)" }}>
                         <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.82rem", fontWeight: 700 }}>
@@ -630,6 +612,11 @@ export default function App() {
                           ))}
                         </div>
 
+                        {report.selectedSize !== report.recommendedSize && (
+                          <button className="btn btn-sm" style={{marginTop: 8}} onClick={() => setSelectedSizes(prev => ({ ...prev, [report.garmentId]: report.recommendedSize }))}>
+                            Try recommended size {report.recommendedSize}
+                          </button>
+                        )}
                         {report.notes.length > 0 && (
                           <div className="muted" style={{ fontSize: "0.75rem", marginTop: "0.45rem" }}>
                             {report.notes[0]}
@@ -724,15 +711,12 @@ export default function App() {
         )}
       </main>
 
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        byoApiKey={byoApiKey}
-        setByoApiKey={setByoApiKey}
-        preferRemote={preferRemote}
-        setPreferRemote={setPreferRemote}
-        serverConfigured={health?.clothsyConfigured ?? false}
-      />
+      {photoOpen && <PhotoTryOn
+        configured={health?.clothsyConfigured ?? false}
+        garments={selectedGarments}
+        onClose={() => setPhotoOpen(false)}
+        onRun={runTryOnJob}
+      />}
 
       <CustomModelModal
         open={modelModalOpen}
@@ -751,7 +735,7 @@ export default function App() {
         onCreate={async (payload) => {
           const { garment } = await api.createGarment(payload);
           setGarments((prev) => [...prev, garment]);
-          setSelectedGarmentIds((prev) => [...prev, garment.id]);
+          toggleGarment(garment);
           showToast(`Added ${garment.name}`);
         }}
       />

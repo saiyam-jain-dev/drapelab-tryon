@@ -1,3 +1,5 @@
+import type { GarmentInput } from "../shared/garment";
+import { previewApi } from "./previewApi";
 import type {
   AccessibilityTag,
   CapsulePlan,
@@ -10,13 +12,14 @@ import type {
   SeasonTag,
   SizeLabel,
   TryOnJob,
+  TryOnPhotos,
   TuckMode
 } from "@shared/types";
 
 export interface HealthResponse {
   status: string;
   clothsyConfigured: boolean;
-  mode: "clothsy-ready" | "local-only";
+  mode: "clothsy-configured" | "local-only";
   modelsCount: number;
   garmentsCount: number;
 }
@@ -37,11 +40,9 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export const api = {
-  getHealth(byoKey?: string): Promise<HealthResponse> {
-    const headers: Record<string, string> = {};
-    if (byoKey?.trim()) headers["X-Clothsy-Key"] = byoKey.trim();
-    return requestJson<HealthResponse>("/api/health", { headers });
+const serverApi = {
+  getHealth(): Promise<HealthResponse> {
+    return requestJson<HealthResponse>("/api/health");
   },
 
   getModels(): Promise<{ models: ModelProfile[] }> {
@@ -73,26 +74,7 @@ export const api = {
     return requestJson(`/api/garments${qs ? `?${qs}` : ""}`);
   },
 
-  createGarment(payload: {
-    name: string;
-    brand: string;
-    category: GarmentItem["category"];
-    primaryHex: string;
-    fabric: GarmentItem["fabric"];
-    stretchPct: number;
-    formality: GarmentItem["formality"];
-    seasons: SeasonTag[];
-    priceUsd: number;
-    resaleCircular: boolean;
-    accessibilityFeatures: AccessibilityTag[];
-    accessibilityNotes: string;
-    imageUrl?: string;
-    chestCm: number;
-    waistCm: number;
-    hipCm: number;
-    shoulderCm: number;
-    lengthCm: number;
-  }): Promise<{ garment: GarmentItem }> {
+  createGarment(payload: GarmentInput): Promise<{ garment: GarmentItem }> {
     return requestJson("/api/garments", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -122,15 +104,12 @@ export const api = {
       lightingPreset: LightingPreset;
       tuckMode: TuckMode;
       idempotencyKey?: string;
-      preferRemote?: boolean;
-    },
-    byoKey?: string
+      photos?: TryOnPhotos;
+    }
   ): Promise<{ job: TryOnJob }> {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (byoKey?.trim()) headers["X-Clothsy-Key"] = byoKey.trim();
     return requestJson("/api/tryons", {
       method: "POST",
-      headers,
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
   },
@@ -156,7 +135,7 @@ export const api = {
     return requestJson("/api/looks");
   },
 
-  saveLook(payload: Omit<SavedLook, "id" | "createdAt">): Promise<{ look: SavedLook }> {
+  saveLook(payload: Pick<SavedLook, "title" | "modelId" | "garmentIds" | "selectedSizes" | "lightingPreset" | "tuckMode" | "notes">): Promise<{ look: SavedLook }> {
     return requestJson("/api/looks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -170,3 +149,7 @@ export const api = {
     });
   }
 };
+
+export type StudioApi = typeof serverApi;
+export const staticPreview = import.meta.env.MODE === "preview";
+export const api: StudioApi = staticPreview ? previewApi : serverApi;

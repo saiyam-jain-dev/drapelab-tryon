@@ -46,9 +46,7 @@ function lightenHex(hex: string, factor: number): string {
   const clean = hex.replace("#", "");
   const r = Math.min(255, Math.round(parseInt(clean.slice(0, 2), 16) + (255 - parseInt(clean.slice(0, 2), 16)) * factor));
   const g = Math.min(255, Math.round(parseInt(clean.slice(2, 4), 16) + (255 - parseInt(clean.slice(2, 4), 16)) * factor));
-  const b = Math.min(255, Math.round(parseInt(clean.slice(4, 6), 16) + (255 - parseInt(clean.slice(4, 6)) * 0) * 0));
   const bVal = Math.min(255, Math.round(parseInt(clean.slice(4, 6), 16) + (255 - parseInt(clean.slice(4, 6), 16)) * factor));
-  void b;
   return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${bVal.toString(16).padStart(2, "0")}`;
 }
 
@@ -325,16 +323,7 @@ export function renderCompositeSvg(params: {
       </g>`
     : "";
 
-  const customPortraitBadge = model.imageUrl
-    ? `<g>
-        <defs>
-          <clipPath id="user-head-clip">
-            <circle cx="${rig.cx}" cy="${rig.headY}" r="27" />
-          </clipPath>
-        </defs>
-        <image href="${escapeXml(model.imageUrl)}" x="${rig.cx - 28}" y="${rig.headY - 28}" width="56" height="56" preserveAspectRatio="xMidYMid slice" clip-path="url(#user-head-clip)" />
-      </g>`
-    : `<circle cx="${rig.cx}" cy="${rig.headY}" r="26" fill="${model.skinHex}" stroke="${skinShade}" stroke-width="1.4" />
+  const portrait = `<circle cx="${rig.cx}" cy="${rig.headY}" r="26" fill="${model.skinHex}" stroke="${skinShade}" stroke-width="1.4" />
        <path d="M ${rig.cx - 25} ${rig.headY - 8} Q ${rig.cx} ${rig.headY - 38} ${rig.cx + 25} ${rig.headY - 8} Q ${rig.cx} ${rig.headY - 22} ${rig.cx - 25} ${rig.headY - 8} Z" fill="#2A2421" />`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 620" role="img" aria-label="Virtual try-on composite for ${escapeXml(model.name)}">
@@ -383,14 +372,14 @@ export function renderCompositeSvg(params: {
              Z"
           fill="${model.skinHex}" stroke="${skinShade}" stroke-width="1.2" />
 
-    ${customPortraitBadge}
+    ${portrait}
     ${garmentMarkup}
   </g>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#4A4540">
     <text x="16" y="24">MODEL: ${escapeXml(model.name.toUpperCase())} · ${model.heightCm}CM</text>
     <text x="16" y="39">LIGHT: ${lightingPreset.toUpperCase()} · TUCK: ${tuckMode.toUpperCase()}</text>
-    <text x="16" y="602">DRAPELAB PIECEWISE MESH COMPOSITOR</text>
+    <text x="16" y="602">DRAPELAB  /  LOCAL OUTFIT SKETCH</text>
   </g>
 </svg>`;
 }

@@ -139,7 +139,15 @@ export type TryOnJobStatus =
 
 export type TryOnEngine = "clothsy-api" | "local-compositor" | "local-fallback";
 
+export interface TryOnPhotos {
+  modelImageUrl: string;
+  garmentImageUrl: string;
+  garmentId: string;
+  consentGranted: true;
+}
+
 export interface TryOnJob {
+  photoGarmentId: string | null;
   id: string;
   idempotencyKey: string;
   status: TryOnJobStatus;

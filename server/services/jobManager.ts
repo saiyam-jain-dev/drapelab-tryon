@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   LightingPreset,
   SizeLabel,
-  TryOnEngine,
+  TryOnPhotos,
   TryOnJob,
   TryOnJobStatus,
   TuckMode
@@ -10,7 +10,7 @@ import type {
 import { analyzeOutfitColorHarmony } from "../engines/colorHarmony.js";
 import { analyzeOutfitFit } from "../engines/fitScoring.js";
 import { renderCompositeSvg } from "../engines/meshCompositor.js";
-import { ClothsyClient, type ClothsyConfig } from "./clothsyClient.js";
+import { ClothsyClient, ClothsyClientError, type ClothsyConfig } from "./clothsyClient.js";
 import type { AppStore } from "./store.js";
 
 export interface EnqueueTryOnInput {
@@ -20,9 +20,7 @@ export interface EnqueueTryOnInput {
   lightingPreset?: LightingPreset;
   tuckMode?: TuckMode;
   idempotencyKey?: string;
-  preferRemote?: boolean;
-  byoApiKey?: string;
-  clothsyConfigOverride?: ClothsyConfig;
+  photos?: TryOnPhotos;
 }
 
 export class JobManager {
@@ -34,6 +32,10 @@ export class JobManager {
     this.defaultClothsyConfig = defaultClothsyConfig;
   }
 
+  isConfigured(): boolean {
+    return Boolean((this.defaultClothsyConfig.apiKey ?? process.env.CLOTHSY_API_KEY ?? "").trim());
+  }
+
   private transition(job: TryOnJob, status: TryOnJobStatus, detail: string): void {
     const now = new Date().toISOString();
     job.status = status;
@@ -43,14 +45,17 @@ export class JobManager {
   }
 
   enqueue(input: EnqueueTryOnInput): TryOnJob {
-    const key =
-      input.idempotencyKey?.trim() ||
-      `${input.modelId}:${input.garmentIds.join(",")}:${input.lightingPreset ?? "6500k"}:${input.tuckMode ?? "untucked"}:${JSON.stringify(input.selectedSizes ?? {})}`;
+    const photos = input.photos;
+    if (photos && (!photos.consentGranted || !input.garmentIds.includes(photos.garmentId))) {
+      throw new Error("Confirm consent and choose a garment in this outfit.");
+    }
+    const attempt = input.idempotencyKey?.trim() || (photos ? randomUUID() : "local");
+    const key = createHash("sha256")
+      .update(JSON.stringify([attempt, input.modelId, input.garmentIds, input.selectedSizes, input.lightingPreset, input.tuckMode, photos]))
+      .digest("hex");
 
     const existing = this.store.getJobByIdempotency(key);
-    if (existing && existing.status !== "failed") {
-      return existing;
-    }
+    if (existing && existing.status !== "failed") return existing;
 
     const model = this.store.getModel(input.modelId);
     if (!model) {
@@ -66,14 +71,15 @@ export class JobManager {
     }
 
     const now = new Date().toISOString();
-    const resolvedKey = (input.byoApiKey ?? process.env.CLOTHSY_API_KEY ?? "").trim();
-    const willTryRemote = (input.preferRemote ?? true) && resolvedKey.length > 0;
+    const resolvedKey = (this.defaultClothsyConfig.apiKey ?? process.env.CLOTHSY_API_KEY ?? "").trim();
+    if (photos && !resolvedKey) throw new Error("Set CLOTHSY_API_KEY on the server for photo try-on.");
 
     const job: TryOnJob = {
-      id: `job-${randomUUID().slice(0, 8)}`,
+      id: `job-${randomUUID()}`,
       idempotencyKey: key,
       status: "queued",
-      engine: willTryRemote ? "clothsy-api" : "local-compositor",
+      photoGarmentId: photos?.garmentId ?? null,
+      engine: photos ? "clothsy-api" : "local-compositor",
       modelId: model.id,
       garmentIds: garments.map((g) => g.id),
       selectedSizes: input.selectedSizes ?? {},
@@ -93,11 +99,11 @@ export class JobManager {
     this.store.saveJob(job);
 
     // Run async pipeline in background microtask so HTTP returns 202 immediately
-    void this.processJob(job, resolvedKey, input.clothsyConfigOverride);
+    void this.processJob(job, resolvedKey, photos);
     return job;
   }
 
-  async processJob(job: TryOnJob, apiKey: string, configOverride?: ClothsyConfig): Promise<TryOnJob> {
+  private async processJob(job: TryOnJob, apiKey: string, photos?: TryOnPhotos): Promise<TryOnJob> {
     try {
       this.transition(job, "preparing", "Running anthropometric fit and CIE Lab color analysis.");
       const model = this.store.getModel(job.modelId)!;
@@ -112,53 +118,30 @@ export class JobManager {
       }
       job.selectedSizes = resolvedSizes;
 
-      let engine: TryOnEngine = "local-compositor";
-      const hasUsableUrls = Boolean(model.imageUrl && garments[0]?.imageUrl);
-
-      if (job.engine === "clothsy-api" && apiKey.length > 0) {
-        const client = new ClothsyClient({
-          ...this.defaultClothsyConfig,
-          ...configOverride,
-          apiKey
-        });
-
-        if (hasUsableUrls) {
-          this.transition(job, "remote_pending", "Dispatching try-on job to Clothsy AI API.");
-          try {
-            const remote = await client.runTryOn(
-              {
-                modelImageUrl: model.imageUrl!,
-                garmentImageUrl: garments[0].imageUrl!,
-                category: garments[0].category,
-                consentGranted: true
-              },
-              (remoteId) => {
-                job.remoteJobId = remoteId;
-                this.store.saveJob(job);
-              }
-            );
-            job.remoteJobId = remote.remoteJobId;
-            job.resultUrl = remote.resultUrl;
-            engine = "clothsy-api";
-          } catch (err) {
-            engine = "local-fallback";
-            job.fallbackReason = err instanceof Error ? err.message : "Clothsy upstream error";
-            this.transition(
-              job,
-              "compositing",
-              `Clothsy unavailable (${job.fallbackReason}); falling back to local mesh compositor.`
-            );
-          }
-        } else {
-          engine = "local-fallback";
-          job.fallbackReason = "Preset studio models use local SVG mesh rig (supply model & garment photo URLs for remote raster inference).";
-          this.transition(job, "compositing", job.fallbackReason);
+      if (photos) {
+        const garment = garments.find(g => g.id === photos.garmentId)!;
+        this.transition(job, "remote_pending", `Sending two photos to Clothsy for ${garment.name}.`);
+        try {
+          const client = new ClothsyClient({ ...this.defaultClothsyConfig, apiKey });
+          const remote = await client.runTryOn(
+            { ...photos, title: garment.name, idempotencyKey: job.idempotencyKey },
+            (remoteId) => {
+              job.remoteJobId = remoteId;
+              this.store.saveJob(job);
+            }
+          );
+          job.resultUrl = remote.resultUrl;
+        } catch (err) {
+          job.engine = "local-fallback";
+          job.fallbackReason = err instanceof ClothsyClientError
+            ? err.message
+            : "Could not reach Clothsy. Check your connection before retrying.";
+          this.transition(job, "compositing", "Showing the local sketch because the photo preview failed.");
         }
       } else {
-        this.transition(job, "compositing", "Compositing layered piecewise garment mesh locally.");
+        this.transition(job, "compositing", "Drawing the selected outfit locally.");
       }
 
-      job.engine = engine;
       job.resultSvg = renderCompositeSvg({
         model,
         garments,
@@ -167,7 +150,7 @@ export class JobManager {
         tuckMode: job.tuckMode
       });
 
-      this.transition(job, "succeeded", `Render complete via ${engine}.`);
+      this.transition(job, "succeeded", `Preview complete via ${job.engine}.`);
       return job;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Unknown try-on processing failure";

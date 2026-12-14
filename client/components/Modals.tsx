@@ -1,12 +1,13 @@
-import { useState, type ChangeEvent, type FormEvent } from "react";
+import type { GarmentInput } from "../../shared/garment";
+import { staticPreview } from "../api";
+import { useState, type FormEvent } from "react";
 import { X } from "lucide-react";
 import type {
   AccessibilityTag,
   FitPreference,
   GarmentItem,
   ModelProfile,
-  PoseType,
-  SeasonTag
+  PoseType
 } from "@shared/types";
 
 const ACCESSIBILITY_OPTIONS: Array<{ tag: AccessibilityTag; label: string }> = [
@@ -17,76 +18,6 @@ const ACCESSIBILITY_OPTIONS: Array<{ tag: AccessibilityTag; label: string }> = [
   { tag: "pull-on-waist", label: "Pull-on waist" },
   { tag: "sensory-friendly", label: "Sensory friendly" }
 ];
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Failed to read file"));
-    reader.readAsDataURL(file);
-  });
-}
-
-export function SettingsModal(props: {
-  open: boolean;
-  onClose: () => void;
-  byoApiKey: string;
-  setByoApiKey: (key: string) => void;
-  preferRemote: boolean;
-  setPreferRemote: (v: boolean) => void;
-  serverConfigured: boolean;
-}) {
-  if (!props.open) return null;
-  return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Engine settings">
-      <div className="modal-card">
-        <div className="panel-header">
-          <h2 className="panel-title">Try-on engine & Clothsy AI settings</h2>
-          <button type="button" className="btn btn-sm" onClick={props.onClose} aria-label="Close settings">
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="banner-note">
-          Server env key status: <strong>{props.serverConfigured ? "Configured" : "Not set (local mode)"}</strong>.
-          Optional keys entered below stay in memory for this browser tab and are sent only in the{" "}
-          <code>X-Clothsy-Key</code> request header.
-        </div>
-
-        <div className="form-field" style={{ marginTop: "0.85rem" }}>
-          <label htmlFor="byo-clothsy-key">Clothsy API Key (optional BYO key)</label>
-          <input
-            id="byo-clothsy-key"
-            type="password"
-            placeholder="clothsy_live_..."
-            value={props.byoApiKey}
-            onChange={(e) => props.setByoApiKey(e.target.value)}
-          />
-        </div>
-
-        <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.85rem", fontSize: "0.84rem" }}>
-          <input
-            type="checkbox"
-            checked={props.preferRemote}
-            onChange={(e) => props.setPreferRemote(e.target.checked)}
-          />
-          Use Clothsy remote API when key and photo URLs are present (falls back to local mesh compositor otherwise)
-        </label>
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem", marginTop: "1.1rem" }}>
-          {props.byoApiKey && (
-            <button type="button" className="btn" onClick={() => props.setByoApiKey("")}>
-              Clear key
-            </button>
-          )}
-          <button type="button" className="btn btn-primary" onClick={props.onClose}>
-            Done
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export function CustomModelModal(props: {
   open: boolean;
@@ -104,16 +35,10 @@ export function CustomModelModal(props: {
   const [pose, setPose] = useState<PoseType>("front-neutral");
   const [fitPreference, setFitPreference] = useState<FitPreference>("tailored");
   const [needs, setNeeds] = useState<AccessibilityTag[]>([]);
-  const [imageUrl, setImageUrl] = useState<string | undefined>(undefined);
+  const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   if (!props.open) return null;
-
-  const handleFile = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImageUrl(await readFileAsDataUrl(file));
-  };
 
   const toggleNeed = (tag: AccessibilityTag) => {
     setNeeds((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
@@ -122,6 +47,7 @@ export function CustomModelModal(props: {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    setError("");
     setSubmitting(true);
     try {
       await props.onCreate({
@@ -136,12 +62,12 @@ export function CustomModelModal(props: {
         skinHex,
         pose,
         fitPreference,
-        accessibilityNeeds: needs,
-        imageUrl
+        accessibilityNeeds: needs
       });
       setName("");
-      setImageUrl(undefined);
       props.onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Check the values and try again.");
     } finally {
       setSubmitting(false);
     }
@@ -158,7 +84,9 @@ export function CustomModelModal(props: {
         </div>
 
         <form onSubmit={handleSubmit}>
+          {error && <p role="alert">{error}</p>}
           <div className="form-grid">
+            <p className="muted" style={{ gridColumn: "1 / -1", margin: 0 }}>{staticPreview ? "Your profile stays in this tab until you reload." : "The server saves this profile on disk. Use a nickname and sample measurements on a shared device."}</p>
             <div className="form-field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="model-name">Display name</label>
               <input id="model-name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Priya S." />
@@ -208,10 +136,6 @@ export function CustomModelModal(props: {
                 <option value="seated-accessible">Seated / wheelchair fit</option>
               </select>
             </div>
-            <div className="form-field" style={{ gridColumn: "1 / -1" }}>
-              <label htmlFor="model-photo">Optional shopper portrait photo</label>
-              <input id="model-photo" type="file" accept="image/*" onChange={handleFile} />
-            </div>
           </div>
 
           <div style={{ marginTop: "0.75rem" }}>
@@ -245,26 +169,7 @@ export function CustomModelModal(props: {
 export function CustomGarmentModal(props: {
   open: boolean;
   onClose: () => void;
-  onCreate: (payload: {
-    name: string;
-    brand: string;
-    category: GarmentItem["category"];
-    primaryHex: string;
-    fabric: GarmentItem["fabric"];
-    stretchPct: number;
-    formality: GarmentItem["formality"];
-    seasons: SeasonTag[];
-    priceUsd: number;
-    resaleCircular: boolean;
-    accessibilityFeatures: AccessibilityTag[];
-    accessibilityNotes: string;
-    imageUrl?: string;
-    chestCm: number;
-    waistCm: number;
-    hipCm: number;
-    shoulderCm: number;
-    lengthCm: number;
-  }) => Promise<void>;
+  onCreate: (payload: GarmentInput) => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [brand, setBrand] = useState("Personal Closet");
@@ -276,20 +181,15 @@ export function CustomGarmentModal(props: {
   const [resaleCircular, setResaleCircular] = useState(true);
   const [features, setFeatures] = useState<AccessibilityTag[]>([]);
   const [notes, setNotes] = useState("Custom garment uploaded by user.");
-  const [imageUrl, setImageUrl] = useState<string | undefined>(undefined);
+  const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   if (!props.open) return null;
 
-  const handleFile = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImageUrl(await readFileAsDataUrl(file));
-  };
-
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    setError("");
     setSubmitting(true);
     try {
       await props.onCreate({
@@ -305,7 +205,6 @@ export function CustomGarmentModal(props: {
         resaleCircular,
         accessibilityFeatures: features,
         accessibilityNotes: notes,
-        imageUrl,
         chestCm: 102,
         waistCm: 88,
         hipCm: 100,
@@ -313,8 +212,9 @@ export function CustomGarmentModal(props: {
         lengthCm: category === "bottom" ? 100 : 71
       });
       setName("");
-      setImageUrl(undefined);
       props.onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Check the values and try again.");
     } finally {
       setSubmitting(false);
     }
@@ -331,6 +231,7 @@ export function CustomGarmentModal(props: {
         </div>
 
         <form onSubmit={handleSubmit}>
+          {error && <p role="alert">{error}</p>}
           <div className="form-grid">
             <div className="form-field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="garment-name">Garment name</label>
@@ -377,10 +278,6 @@ export function CustomGarmentModal(props: {
                 <option value="formal">Formal</option>
                 <option value="athleisure">Athleisure</option>
               </select>
-            </div>
-            <div className="form-field" style={{ gridColumn: "1 / -1" }}>
-              <label htmlFor="garment-photo">Optional garment photo</label>
-              <input id="garment-photo" type="file" accept="image/*" onChange={handleFile} />
             </div>
           </div>
 

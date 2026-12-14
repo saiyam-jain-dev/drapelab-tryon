@@ -6,7 +6,23 @@ import { ClothsyClient, ClothsyClientError } from "../services/clothsyClient.js"
 import { JobManager } from "../services/jobManager.js";
 import { AppStore } from "../services/store.js";
 
+const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const JPEG = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+
 describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
+  it("rejects unapproved or invalid photos before uploading either file", async () => {
+    let calls = 0;
+    const client = new ClothsyClient({
+      apiKey: "fixture",
+      fetchImpl: async () => { calls++; throw new Error("Unexpected upload"); }
+    });
+    const input = { modelImageUrl: PNG, garmentImageUrl: JPEG, title: "Blue shirt", consentGranted: false };
+    await expect(client.submitTryOn(input)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(client.submitTryOn({ ...input, consentGranted: true, garmentImageUrl: "bad" }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    expect(calls).toBe(0);
+  });
+
   it("renders valid SVG and changes layer order between untucked and tucked modes", () => {
     const model = DEFAULT_MODELS.find((m) => m.id === "model-devon")!;
     const top = DEFAULT_GARMENTS.find((g) => g.id === "garment-terracotta-shirt")!;
@@ -48,19 +64,28 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
   });
 
   it("executes Clothsy upload + POST /tryons + polling workflow against mocked HTTP", async () => {
-    let calls: string[] = [];
+    const calls: string[] = [];
     let pollCount = 0;
 
-    const mockFetch: typeof fetch = async (input) => {
+    const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       calls.push(url);
+      const request = new Request(url, init);
+      expect(request.headers.get("Authorization")).toBe("Bearer clothsy_test_key");
 
       if (url.endsWith("/images")) {
-        return new Response(JSON.stringify({ url: "https://cdn.clothsy.test/img-123.png" }), {
+        const data = await request.formData();
+        const file = data.get("file") as File;
+        expect(file.size).toBeGreaterThan(0);
+        return new Response(JSON.stringify({ id: file.type === "image/png" ? "img_person" : "img_garment" }), {
           status: 201
         });
       }
       if (url.endsWith("/tryons")) {
+        expect(request.headers.get("Idempotency-Key")).toMatch(/^[a-zA-Z0-9_-]{8,128}$/);
+        expect(await request.json()).toEqual({
+          personImageId: "img_person", garmentImageId: "img_garment", title: "Teal shirt", consent: true
+        });
         return new Response(JSON.stringify({ id: "remote-job-99", status: "pending" }), {
           status: 202
         });
@@ -85,9 +110,9 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
     });
 
     const result = await client.runTryOn({
-      modelImageUrl: "data:image/png;base64,AAAA",
-      garmentImageUrl: "https://example.com/shirt.png",
-      category: "top",
+      modelImageUrl: PNG,
+      garmentImageUrl: JPEG,
+      title: "Teal shirt",
       consentGranted: true
     });
 
@@ -99,16 +124,9 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
 
   it("falls back cleanly to local compositor when Clothsy upstream returns 503 and deduplicates idempotency keys", async () => {
     const store = new AppStore({ persistPath: null });
-    const m = store.saveModel({
-      ...DEFAULT_MODELS[0],
-      id: "model-with-photo",
-      imageUrl: "https://example.com/person.jpg"
-    });
-    const g = store.saveGarment({
-      ...DEFAULT_GARMENTS[0],
-      id: "garment-with-photo",
-      imageUrl: "https://example.com/shirt.jpg"
-    });
+    const m = DEFAULT_MODELS[0];
+    const g = DEFAULT_GARMENTS[0];
+    const photos = { garmentId: g.id, modelImageUrl: PNG, garmentImageUrl: JPEG, consentGranted: true as const };
 
     const failingFetch: typeof fetch = async () => {
       return new Response(JSON.stringify({ error: "Service unavailable" }), { status: 503 });
@@ -117,6 +135,7 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
     const manager = new JobManager(store, {
       baseUrl: "https://api.clothsy.test/api/v1",
       pollIntervalMs: 5,
+      apiKey: "clothsy_test_key",
       fetchImpl: failingFetch
     });
 
@@ -124,13 +143,13 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
       modelId: m.id,
       garmentIds: [g.id],
       idempotencyKey: "same-request-key",
-      byoApiKey: "clothsy_test_key"
+      photos
     });
     const job2 = manager.enqueue({
       modelId: m.id,
       garmentIds: [g.id],
       idempotencyKey: "same-request-key",
-      byoApiKey: "clothsy_test_key"
+      photos
     });
 
     expect(job1.id).toBe(job2.id);
@@ -153,7 +172,7 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
       badClient.submitTryOn({
         modelImageUrl: "https://example.com/a.jpg",
         garmentImageUrl: "https://example.com/b.jpg",
-        category: "top",
+        title: "Shirt",
         consentGranted: true
       })
     ).rejects.toBeInstanceOf(ClothsyClientError);

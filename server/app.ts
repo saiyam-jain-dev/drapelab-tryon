@@ -1,5 +1,5 @@
+import { createGarment } from "../shared/garment.js";
 import express, { type Request, type Response } from "express";
-import cors from "cors";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -16,6 +16,7 @@ import { analyzeOutfitColorHarmony } from "./engines/colorHarmony.js";
 import { analyzeOutfitFit } from "./engines/fitScoring.js";
 import { buildCapsulePlan } from "./engines/capsuleGraph.js";
 import { renderCompositeSvg } from "./engines/meshCompositor.js";
+import { parsePhoto } from "./services/clothsyClient.js";
 import { JobManager } from "./services/jobManager.js";
 import { AppStore } from "./services/store.js";
 
@@ -44,7 +45,7 @@ const createModelSchema = z.object({
   pose: z.enum(["front-neutral", "relaxed-three-quarter", "seated-accessible"]).default("front-neutral"),
   fitPreference: z.enum(["compression", "tailored", "relaxed", "oversized"]).default("tailored"),
   accessibilityNeeds: z.array(accessibilityTagSchema).default([]),
-  imageUrl: z.string().max(2_000_000).optional()
+  imageUrl: z.never().optional()
 });
 
 const createGarmentSchema = z.object({
@@ -61,7 +62,7 @@ const createGarmentSchema = z.object({
   resaleCircular: z.boolean().default(false),
   accessibilityFeatures: z.array(accessibilityTagSchema).default([]),
   accessibilityNotes: z.string().max(200).default("Standard garment construction."),
-  imageUrl: z.string().max(2_000_000).optional(),
+  imageUrl: z.never().optional(),
   baseSize: sizeLabelSchema.default("M"),
   chestCm: z.number().min(70).max(160).default(102),
   waistCm: z.number().min(60).max(150).default(90),
@@ -72,7 +73,7 @@ const createGarmentSchema = z.object({
 
 const analyzeSchema = z.object({
   modelId: z.string().min(1),
-  garmentIds: z.array(z.string().min(1)).min(1),
+  garmentIds: z.array(z.string().min(1)).min(1).max(5),
   selectedSizes: z.record(z.string(), sizeLabelSchema).optional(),
   lightingPreset: lightingSchema.default("6500k"),
   tuckMode: tuckSchema.default("untucked")
@@ -80,8 +81,13 @@ const analyzeSchema = z.object({
 
 const enqueueTryOnSchema = analyzeSchema.extend({
   idempotencyKey: z.string().max(120).optional(),
-  preferRemote: z.boolean().optional()
-});
+  photos: z.object({
+    modelImageUrl: z.string().max(5_600_000).startsWith("data:image/"),
+    garmentImageUrl: z.string().max(5_600_000).startsWith("data:image/"),
+    garmentId: z.string().min(1),
+    consentGranted: z.literal(true)
+  }).optional()
+}).refine(d => !d.photos || (d.garmentIds.includes(d.photos.garmentId) && z.string().uuid().safeParse(d.idempotencyKey).success));
 
 const capsuleSchema = z.object({
   targetSize: z.number().int().min(3).max(10).default(6),
@@ -93,15 +99,15 @@ const capsuleSchema = z.object({
 const saveLookSchema = z.object({
   title: z.string().min(1).max(80),
   modelId: z.string().min(1),
-  garmentIds: z.array(z.string().min(1)).min(1),
+  garmentIds: z.array(z.string().min(1)).min(1).max(5),
   selectedSizes: z.record(z.string(), sizeLabelSchema).default({}),
   lightingPreset: lightingSchema.default("6500k"),
   tuckMode: tuckSchema.default("untucked"),
-  fitConfidence: z.number().min(0).max(100),
-  harmonyScore: z.number().min(0).max(100),
-  engine: z.enum(["clothsy-api", "local-compositor", "local-fallback"]).default("local-compositor"),
-  previewSvg: z.string().min(1),
-  previewUrl: z.string().nullable().default(null),
+  fitConfidence: z.number().min(0).max(100).optional(),
+  harmonyScore: z.number().min(0).max(100).optional(),
+  engine: z.literal("local-compositor").default("local-compositor"),
+  previewSvg: z.string().optional(),
+  previewUrl: z.null().default(null),
   notes: z.string().max(240).default("")
 });
 
@@ -116,18 +122,28 @@ export function createApp(deps: AppDependencies = {}) {
   const jobManager = deps.jobManager ?? new JobManager(store);
   const app = express();
 
-  app.use(cors());
-  app.use(express.json({ limit: "4mb" }));
+  app.use("/api", (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  });
+  // Allow for base64 expansion of two 4 MB photos only on the job endpoint.
+  app.post("/api/tryons", express.json({ limit: "11mb" }));
+  app.use(express.json({ limit: "1mb" }));
+  app.use(((err, _req, res, next) => {
+    if (err.type === "entity.too.large" || err.type === "entity.parse.failed") {
+      res.status(err.status).json({ error: "Check the request format and photo sizes." });
+      return;
+    }
+    next(err);
+  }) as express.ErrorRequestHandler);
 
   app.get("/api/health", (req: Request, res: Response) => {
-    const headerKey = typeof req.headers["x-clothsy-key"] === "string" ? req.headers["x-clothsy-key"].trim() : "";
-    const envKey = (process.env.CLOTHSY_API_KEY ?? "").trim();
-    const clothsyConfigured = headerKey.length > 0 || envKey.length > 0;
+    const clothsyConfigured = jobManager.isConfigured();
 
     res.json({
       status: "ok",
       clothsyConfigured,
-      mode: clothsyConfigured ? "clothsy-ready" : "local-only",
+      mode: clothsyConfigured ? "clothsy-configured" : "local-only",
       modelsCount: store.listModels().length,
       garmentsCount: store.listGarments().length
     });
@@ -157,8 +173,7 @@ export function createApp(deps: AppDependencies = {}) {
       skinHex: data.skinHex,
       pose: data.pose,
       fitPreference: data.fitPreference,
-      accessibilityNeeds: data.accessibilityNeeds,
-      imageUrl: data.imageUrl
+      accessibilityNeeds: data.accessibilityNeeds
     };
     store.saveModel(model);
     res.status(201).json({ model });
@@ -195,31 +210,7 @@ export function createApp(deps: AppDependencies = {}) {
       return;
     }
     const d = parsed.data;
-    const garment: GarmentItem = {
-      id: `garment-${randomUUID().slice(0, 8)}`,
-      name: d.name,
-      brand: d.brand,
-      category: d.category,
-      primaryHex: d.primaryHex,
-      accentHex: d.accentHex,
-      fabric: d.fabric,
-      stretchPct: d.stretchPct,
-      formality: d.formality,
-      seasons: d.seasons,
-      priceUsd: d.priceUsd,
-      resaleCircular: d.resaleCircular,
-      accessibilityFeatures: d.accessibilityFeatures,
-      accessibilityNotes: d.accessibilityNotes,
-      silhouette: d.category === "bottom" ? "straight-jean" : d.category === "dress" ? "midi-dress" : "camp-shirt",
-      imageUrl: d.imageUrl,
-      sizeSpecs: {
-        XS: { chestCm: d.chestCm - 8, waistCm: d.waistCm - 8, hipCm: d.hipCm - 8, shoulderCm: d.shoulderCm - 2, lengthCm: d.lengthCm - 2 },
-        S: { chestCm: d.chestCm - 4, waistCm: d.waistCm - 4, hipCm: d.hipCm - 4, shoulderCm: d.shoulderCm - 1, lengthCm: d.lengthCm - 1 },
-        M: { chestCm: d.chestCm, waistCm: d.waistCm, hipCm: d.hipCm, shoulderCm: d.shoulderCm, lengthCm: d.lengthCm },
-        L: { chestCm: d.chestCm + 6, waistCm: d.waistCm + 6, hipCm: d.hipCm + 6, shoulderCm: d.shoulderCm + 2, lengthCm: d.lengthCm + 1 },
-        XL: { chestCm: d.chestCm + 12, waistCm: d.waistCm + 12, hipCm: d.hipCm + 12, shoulderCm: d.shoulderCm + 3, lengthCm: d.lengthCm + 2 }
-      }
-    };
+    const garment = createGarment(d, `garment-${randomUUID().slice(0, 8)}`);
     store.saveGarment(garment);
     res.status(201).json({ garment });
   });
@@ -273,20 +264,17 @@ export function createApp(deps: AppDependencies = {}) {
       return;
     }
 
-    const byoApiKey =
-      typeof req.headers["x-clothsy-key"] === "string" ? req.headers["x-clothsy-key"].trim() : undefined;
-
+    const photos = parsed.data.photos;
+    if (photos && (!parsePhoto(photos.modelImageUrl) || !parsePhoto(photos.garmentImageUrl))) {
+      res.status(400).json({ error: "Choose JPEG or PNG files up to 4 MB each." });
+      return;
+    }
+    if (photos && !jobManager.isConfigured()) {
+      res.status(503).json({ error: "The server needs a Clothsy key for a photo preview." });
+      return;
+    }
     try {
-      const job = jobManager.enqueue({
-        modelId: parsed.data.modelId,
-        garmentIds: parsed.data.garmentIds,
-        selectedSizes: parsed.data.selectedSizes as Record<string, SizeLabel> | undefined,
-        lightingPreset: parsed.data.lightingPreset,
-        tuckMode: parsed.data.tuckMode,
-        idempotencyKey: parsed.data.idempotencyKey,
-        preferRemote: parsed.data.preferRemote,
-        byoApiKey
-      });
+      const job = jobManager.enqueue(parsed.data);
       res.status(202).json({ job });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to enqueue job";
@@ -295,7 +283,7 @@ export function createApp(deps: AppDependencies = {}) {
   });
 
   app.get("/api/tryons", (_req: Request, res: Response) => {
-    res.json({ jobs: store.listJobs().slice(0, 20) });
+    res.json({ jobs: store.listJobs().filter(j => !j.photoGarmentId).slice(0, 20) });
   });
 
   app.get("/api/tryons/:id", (req: Request, res: Response) => {
@@ -315,17 +303,19 @@ export function createApp(deps: AppDependencies = {}) {
       return;
     }
     const { targetSize, season, circularOnly, garmentIds } = parsed.data;
-    const source =
-      garmentIds && garmentIds.length > 0
-        ? garmentIds.map((id) => store.getGarment(id)).filter((g): g is GarmentItem => Boolean(g))
-        : store.listGarments();
+    const source = store.listGarments().filter(g => !garmentIds || garmentIds.includes(g.id));
 
     const plan = buildCapsulePlan(source, targetSize, season, circularOnly);
     res.json({ plan });
   });
 
   app.get("/api/looks", (_req: Request, res: Response) => {
-    res.json({ looks: store.listLooks() });
+    // Preserve old files on disk without serving legacy embedded photos or result links.
+    res.json({ looks: store.listLooks().map(look => ({
+      ...look,
+      previewUrl: null,
+      previewSvg: /<image\b/i.test(look.previewSvg) ? "<svg xmlns='http://www.w3.org/2000/svg'/>" : look.previewSvg
+    })) });
   });
 
   app.post("/api/looks", (req: Request, res: Response) => {
@@ -335,18 +325,27 @@ export function createApp(deps: AppDependencies = {}) {
       return;
     }
     const d = parsed.data;
+    const model = store.getModel(d.modelId);
+    const garments = d.garmentIds.map(id => store.getGarment(id)).filter((g): g is GarmentItem => !!g);
+    if (!model || garments.length !== d.garmentIds.length) {
+      res.status(404).json({ error: "This outfit is missing a model or garment." });
+      return;
+    }
+    const fit = analyzeOutfitFit(model, garments, d.selectedSizes);
+    const harmony = analyzeOutfitColorHarmony(model.skinHex, garments, d.lightingPreset);
+    const sizes = Object.fromEntries(fit.perGarment.map(r => [r.garmentId, r.selectedSize]));
     const look: SavedLook = {
       id: `look-${randomUUID().slice(0, 8)}`,
       title: d.title,
       modelId: d.modelId,
       garmentIds: d.garmentIds,
-      selectedSizes: d.selectedSizes as Record<string, SizeLabel>,
+      selectedSizes: sizes,
       lightingPreset: d.lightingPreset,
       tuckMode: d.tuckMode,
-      fitConfidence: d.fitConfidence,
-      harmonyScore: d.harmonyScore,
+      fitConfidence: fit.overallConfidence,
+      harmonyScore: harmony.overallScore,
       engine: d.engine,
-      previewSvg: d.previewSvg,
+      previewSvg: renderCompositeSvg({model, garments, selectedSizes: sizes, lightingPreset: d.lightingPreset, tuckMode: d.tuckMode}),
       previewUrl: d.previewUrl,
       notes: d.notes,
       createdAt: new Date().toISOString()

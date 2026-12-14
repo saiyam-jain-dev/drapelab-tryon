@@ -10,7 +10,8 @@ const store = new AppStore({
 
 const { app } = createApp({ store });
 
-app.listen(PORT, () => {
-  const mode = process.env.CLOTHSY_API_KEY ? "clothsy-ready" : "local-compositor";
-  console.log(`DrapeLab server listening on http://localhost:${PORT} (mode: ${mode})`);
+const host = process.env.HOST || "127.0.0.1";
+app.listen(PORT, host, () => {
+  const mode = process.env.CLOTHSY_API_KEY ? "clothsy-configured" : "local-compositor";
+  console.log(`DrapeLab server listening on http://${host}:${PORT} (mode: ${mode})`);
 });

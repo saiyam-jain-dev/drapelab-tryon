@@ -50,7 +50,7 @@ export class AppStore {
   }
 
   listModels(): ModelProfile[] {
-    return Array.from(this.models.values());
+    return Array.from(this.models.values(), ({ imageUrl, ...model }) => model);
   }
 
   getModel(id: string): ModelProfile | undefined {
@@ -64,7 +64,7 @@ export class AppStore {
   }
 
   listGarments(): GarmentItem[] {
-    return Array.from(this.garments.values());
+    return Array.from(this.garments.values(), ({ imageUrl, ...garment }) => garment);
   }
 
   getGarment(id: string): GarmentItem | undefined {
@@ -78,15 +78,24 @@ export class AppStore {
   }
 
   getJob(id: string): TryOnJob | undefined {
-    return this.jobs.get(id);
+    const job = this.jobs.get(id);
+    if (job && Date.now() - Date.parse(job.createdAt) >= 24 * 60 * 60_000) {
+      this.jobs.delete(id);
+      this.idempotencyIndex.delete(job.idempotencyKey);
+      return undefined;
+    }
+    return job;
   }
 
   getJobByIdempotency(key: string): TryOnJob | undefined {
     const id = this.idempotencyIndex.get(key);
-    return id ? this.jobs.get(id) : undefined;
+    return id ? this.getJob(id) : undefined;
   }
 
   saveJob(job: TryOnJob): TryOnJob {
+    if (!this.jobs.has(job.id)) {
+      for (const id of this.jobs.keys()) this.getJob(id);
+    }
     this.jobs.set(job.id, job);
     this.idempotencyIndex.set(job.idempotencyKey, job.id);
     return job;
