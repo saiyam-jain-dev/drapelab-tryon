@@ -136,8 +136,12 @@ export class ClothsyClient {
       await delay(this.pollIntervalMs, undefined, { signal });
       const data = await this.request(`/tryons/${encodeURIComponent(remoteJobId)}`, { method: "GET" }, signal);
       if (data.status === "pending") continue;
-      if (data.status === "success" && data.resultUrl && new URL(data.resultUrl).protocol === "https:") {
-        return { remoteJobId, resultUrl: data.resultUrl };
+      if (data.status === "success") {
+        const preview = typeof data.resultUrl === "string" ? URL.parse(data.resultUrl) : null;
+        if (preview?.protocol !== "https:" || preview.username || preview.password) {
+          throw new ClothsyClientError("Clothsy returned an invalid preview link.", 502);
+        }
+        return { remoteJobId, resultUrl: preview.href };
       }
       throw new ClothsyClientError("Clothsy could not finish this preview. Try a clearer photo.", 502);
     }

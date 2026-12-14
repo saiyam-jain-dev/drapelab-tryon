@@ -122,6 +122,21 @@ describe("Mesh compositor, capsule graph, and Clothsy async pipeline", () => {
     expect(calls).toContain("https://api.clothsy.test/api/v1/tryons");
   });
 
+  it.each(["invalid", "https://guest:pass@cdn.clothsy.test/render.png", "http://cdn.clothsy.test/render.png"])(
+    "rejects an unusable preview link from Clothsy (%s)",
+    async (resultUrl) => {
+      const client = new ClothsyClient({
+        pollIntervalMs: 0,
+        fetchImpl: async () => Response.json({ status: "success", resultUrl })
+      });
+
+      await expect(client.pollTryOn("remote-job-99")).rejects.toMatchObject({
+        name: "ClothsyClientError",
+        statusCode: 502
+      });
+    }
+  );
+
   it("falls back cleanly to local compositor when Clothsy upstream returns 503 and deduplicates idempotency keys", async () => {
     const store = new AppStore({ persistPath: null });
     const m = DEFAULT_MODELS[0];
